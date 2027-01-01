@@ -14,7 +14,7 @@ internal sealed partial class SparSystem
     /// A fighter in a fight under way: its opponent, the share of its experience it keeps, whether it is a prisoner bout, and whether it is the
     /// prisoner of it.
     /// </summary>
-    readonly record struct Live(CharacterId Opponent, float Experience, bool Bout, bool Prisoner, Bout? Teams, bool Eliminated);
+    readonly record struct Live(CharacterId Opponent, float Experience, bool Bout, bool Prisoner, Bout? Teams, bool Eliminated, int Faction = -1);
 
     static readonly Dictionary<CharacterId, Live> NoneLive = [];
 
@@ -23,7 +23,7 @@ internal sealed partial class SparSystem
     // ---------- the blows ----------
 
     /// <summary>
-    /// A blow about to land: between the two fighters it is softened; a stray one does not reach a bystander, and the player's side does not shoot or
+    /// A blow about to land: between the two fighters it is softened; a stray one does not reach a bystander, and the bout's clan does not shoot or
     /// clip a prisoner in its bout. A finishing blow is made harder each time.
     /// </summary>
     public void HitLanding(World world, ref PendingHit hit)
@@ -40,7 +40,7 @@ internal sealed partial class SparSystem
 
         if (bout is null or { Locked: true })
         {
-            if (Find(hit.Victim) is { Locked: false } theirs && theirs.Of(hit.Victim) is { Out: true } && OnPlayersSide(world, hit.Attacker)
+            if (Find(hit.Victim) is { Locked: false } theirs && theirs.Of(hit.Victim) is { Out: true } && OnPlayersSide(world, hit.Attacker, theirs.OwnerFaction)
                 && (!hit.Intended || hit.Source == CombatHitSource.Projectile))
                 hit.Cancelled = true;
             return;
@@ -76,10 +76,11 @@ internal sealed partial class SparSystem
     static DamagePacket Scaled(DamagePacket packet, float scale) =>
         packet with { Cut = packet.Cut * scale, Blunt = packet.Blunt * scale, Pierce = packet.Pierce * scale, Stun = packet.Stun * scale };
 
-    static bool OnPlayersSide(World world, CharacterId who)
+    static bool OnPlayersSide(World world, CharacterId who, int boutFaction)
     {
         var table = world.Characters;
-        return who.Slot >= 0 && who.Slot < table.HighWater && table.Cold(who.Slot) is { } cold && cold.Faction == world.Player.Faction;
+        if (who.Slot < 0 || who.Slot >= table.HighWater || table.Cold(who.Slot) is not { } cold) return false;
+        return boutFaction >= 0 ? cold.Faction == boutFaction : IsPlayerFaction(world, cold.Faction);
     }
 
     /// <summary>
@@ -128,8 +129,8 @@ internal sealed partial class SparSystem
             : gain.Amount;
 
     /// <summary>
-    /// In a prisoner bout the two choose nobody else to fight, and nobody on the player's side chooses the prisoner. An attack the player orders is
-    /// always allowed (its first blow ends the bout), and so is a real enemy's. Spars need none of this: squadmates do not attack each other.
+    /// In a prisoner bout the two choose nobody else to fight, and nobody in the bout's clan chooses the prisoner. An attack the player orders is
+    /// always allowed (its first blow ends the bout), and so is a real enemy's (including another clan). Spars need none of this: squadmates do not attack each other.
     /// </summary>
     public bool Allows(World world, in EngageAsk ask)
     {
@@ -142,7 +143,7 @@ internal sealed partial class SparSystem
                 return !fighter.Eliminated && live.TryGetValue(ask.Target, out var opponent) && !opponent.Eliminated
                     && teams.Opposes(ask.Attacker, ask.Target);
         }
-        return !(live.TryGetValue(ask.Target, out var target) && target.Prisoner && OnPlayersSide(world, ask.Attacker));
+        return !(live.TryGetValue(ask.Target, out var target) && target.Prisoner && OnPlayersSide(world, ask.Attacker, target.Faction));
     }
 
     // ---------- what is published ----------
@@ -173,7 +174,7 @@ internal sealed partial class SparSystem
                 if (bout.Rules is null) fighters[fighter.Id] = opponent;
                 if (bout.Locked) continue;
 
-                live[fighter.Id] = new Live(opponent, ExperienceOf(bout) / 100f, bout.Rules is not null, fighter.Out, bout.IsTeam ? bout : null, fighter.Eliminated);
+                live[fighter.Id] = new Live(opponent, ExperienceOf(bout) / 100f, bout.Rules is not null, fighter.Out, bout.IsTeam ? bout : null, fighter.Eliminated, bout.OwnerFaction);
 
                 // The one finishing a fight to the death may have to step out to a body that rolled over the edge.
                 if (!fighter.Eliminated && fighter.Inside && bout.KillingSince < 0) rings.Add(new Ring(fighter.Id, bout.Centre, bout.Radius));
@@ -197,13 +198,17 @@ internal sealed partial class SparSystem
             var id = table.IdOf(slot);
             string? arena = InArena(id) ? "in an arena bout" : null;
             candidates[id] = new Candidate(Refusal(cold) ?? arena, BoutRefusal(world, cold, false) ?? arena,
-                cold.Medical is { } medical && TooHurt(medical), cold.IsImprisoned);
+                cold.Medical is { } medical && TooHurt(medical), cold.IsImprisoned, OwnerFactionOf(world, cold));
         }
 
         var opponents = new Dictionary<CharacterId, CharacterId>();
+        var boutFactions = new Dictionary<CharacterId, int>();
         var running = new HashSet<long>();
         foreach (var bout in _bouts)
         {
+            if (bout.OwnerFaction >= 0)
+                foreach (var member in bout.Members)
+                    boutFactions[member.Id] = bout.OwnerFaction;
             if (bout.Rules is null) continue;
             running.Add(bout.Id);
             opponents[bout.A.Id] = bout.B.Id;
@@ -220,14 +225,18 @@ internal sealed partial class SparSystem
             foreach (var id in b) teamOpponents.Add(id, a);
         }
 
-        ApiView = new SparApiView(true, Fighters, candidates, opponents, running) { TeamOpponents = teamOpponents };
+        ApiView = new SparApiView(true, Fighters, candidates, opponents, running)
+        {
+            TeamOpponents = teamOpponents,
+            BoutFactions = boutFactions,
+        };
     }
 
     /// <summary>
     /// Whether a character can fight, as of the last tick: why it cannot spar, why it cannot be in a prisoner bout (too hurt left out, as that
-    /// depends on the bout's rules), whether it is too hurt for a safe one, and whether it is in a cage.
+    /// depends on the bout's rules), whether it is too hurt for a safe one, whether it is in a cage, and its owning clan faction (-1 if unknown).
     /// </summary>
-    internal sealed record Candidate(string? Spar, string? Bout, bool Hurt, bool Caged);
+    internal sealed record Candidate(string? Spar, string? Bout, bool Hurt, bool Caged, int Faction = -1);
 
     internal sealed record SparApiView(bool Ready, IReadOnlyDictionary<CharacterId, CharacterId> Opponents,
         IReadOnlyDictionary<CharacterId, Candidate> Candidates, IReadOnlyDictionary<CharacterId, CharacterId> BoutOpponents,
@@ -235,6 +244,8 @@ internal sealed partial class SparSystem
     {
         internal IReadOnlyDictionary<CharacterId, CharacterId[]> TeamOpponents { get; init; } =
             new Dictionary<CharacterId, CharacterId[]>();
+        internal IReadOnlyDictionary<CharacterId, int> BoutFactions { get; init; } =
+            new Dictionary<CharacterId, int>();
 
         internal bool IsSparHit(CharacterId attacker, CharacterId victim) =>
             TeamOpponents.TryGetValue(attacker, out var enemies) ? Array.IndexOf(enemies, victim) >= 0
@@ -247,7 +258,8 @@ internal sealed partial class SparSystem
     internal static bool CanSpar(CharacterId a, CharacterId b, out string? reason)
     {
         var view = Current?.ApiView ?? Multiplayer.View ?? SparApiView.Empty;
-        reason = Pair(view, a, b, out var first, out var second) ?? first!.Spar ?? second!.Spar;
+        reason = Pair(view, a, b, out var first, out var second) ?? first!.Spar ?? second!.Spar
+            ?? (SameClan(first, second) ? null : "not in your faction");
         return reason is null;
     }
 
@@ -258,10 +270,14 @@ internal sealed partial class SparSystem
 
         string? pair = Pair(view, a, b, out var first, out var second);
         reason = rules.Problem() ?? (a != b && (Busy(a) || Busy(b)) ? AlreadyFighting : null) ?? pair ?? first!.Bout ?? second!.Bout
+            ?? (SameClan(first, second) ? null : second.Caged ? "not in one of your cages" : "not your prisoner")
             ?? PairRefusal(rules, first.Caged, second!.Caged)
             ?? (rules is { KeepSafe: true, ToTheDeath: false } && (first.Hurt || second.Hurt) ? BadlyHurt : null);
         return reason is null;
     }
+
+    static bool SameClan(Candidate first, Candidate second) =>
+        first.Faction < 0 || second.Faction < 0 || first.Faction == second.Faction;
 
     static string? Pair(SparApiView view, CharacterId a, CharacterId b, out Candidate? first, out Candidate? second)
     {

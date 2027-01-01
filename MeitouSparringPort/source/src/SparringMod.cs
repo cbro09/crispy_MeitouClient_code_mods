@@ -58,12 +58,16 @@ public sealed class SparringMod : IMod
         // A prisoner bout another mod started: either fighter can be clicked, the prisoner too.
         var id = target.Id;
         var view = Multiplayer.View ?? SparSystem.Current?.ApiView ?? SparSystem.SparApiView.Empty;
+        bool ownBout = Shown is not { } snapshot
+            || (view.BoutFactions.TryGetValue(id, out int ownerFaction) && ownerFaction >= 0
+                ? ownerFaction == snapshot.Viewer.Faction
+                : !view.Candidates.TryGetValue(id, out var candidate) || candidate.Faction < 0 || candidate.Faction == snapshot.Viewer.Faction);
         if (view.BoutOpponents.ContainsKey(id))
-            return [new UiMenuVerb("Stop Bout", () => context.Enqueue(new StopSparCommand(id) { Tick = context.Tick }))];
+            return ownBout ? [new UiMenuVerb("Stop Bout", () => context.Enqueue(new StopSparCommand(id) { Tick = context.Tick }))] : [];
 
         if (!target.IsPlayer) return [];
         if (view.Opponents.ContainsKey(id))
-            return [new UiMenuVerb("Stop Sparring", () => context.Enqueue(new StopSparCommand(id) { Tick = context.Tick }))];
+            return ownBout ? [new UiMenuVerb("Stop Sparring", () => context.Enqueue(new StopSparCommand(id) { Tick = context.Tick }))] : [];
 
         if (target.Down || target.Imprisoned || !target.CarriedBy.IsNone || target.Body is not { Dead: false }) return [];
 

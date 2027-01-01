@@ -94,6 +94,9 @@ internal sealed partial class SparSystem(PopulationData data, CombatSystem? comb
         /// <summary>It was let out of its cage for the bout.</summary>
         public bool Out;
 
+        /// <summary>The player clan faction that owns this fighter (or its cage). Runtime-only; not serialized.</summary>
+        public int OwnerFaction = -1;
+
         public bool Eliminated;
         public bool Dead;
         public CharacterId Killer = CharacterId.None;
@@ -131,6 +134,9 @@ internal sealed partial class SparSystem(PopulationData data, CombatSystem? comb
         /// <summary>A prisoner bout's id and rules; null rules: a spar.</summary>
         public long Id;
         public PrisonerBoutRules? Rules;
+
+        /// <summary>The player clan faction that owns this bout. Runtime-only; inferred on load.</summary>
+        public int OwnerFaction = -1;
 
         /// <summary>
         /// The end of a fight to the death, while one of them is knocked out: since when (-1: not now), who finishes it, whether it has reached the
@@ -221,7 +227,7 @@ internal sealed partial class SparSystem(PopulationData data, CombatSystem? comb
                 case PrisonerBoutCommand start:
                     StartPrisoners(world, start);
                     break;
-                case StopPrisonerBoutCommand stop when FindBout(stop.Id) is { } bout:
+                case StopPrisonerBoutCommand stop when FindBout(stop.Id) is { } bout && MayStopPrisonerBout(world, stop, bout):
                     Finish(world, bout, End.Stopped);
                     break;
             }
@@ -284,7 +290,8 @@ internal sealed partial class SparSystem(PopulationData data, CombatSystem? comb
         long now = world.Tick;
         var bout = new Bout
         {
-            A = new Fighter { Id = a }, B = new Fighter { Id = b },
+            A = new Fighter { Id = a, OwnerFaction = ca.Faction }, B = new Fighter { Id = b, OwnerFaction = cb.Faction },
+            OwnerFaction = ca.Faction,
             Started = now, LastContact = now, NextOrder = now + ReorderTicks,
             Radius = _options.Circle, Centre = table.Next[sb].Position, Waiting = _options.Circle > 0,
         };

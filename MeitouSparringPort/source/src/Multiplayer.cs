@@ -7,7 +7,7 @@ using Meitou.Simulation.Replication;
 namespace SparringMeitou;
 
 internal sealed record SparNetworkFighter(CharacterId Id, CharacterId Opponent, CharacterId BoutOpponent,
-    SparSystem.Candidate? Candidate, CharacterId[] TeamOpponents);
+    SparSystem.Candidate? Candidate, CharacterId[] TeamOpponents, int OwnerFaction = -1);
 internal sealed record SparNetworkView(string World, string Status, SparNetworkFighter[] Fighters, long[] Running);
 
 internal static class Multiplayer
@@ -55,14 +55,20 @@ internal static class Multiplayer
         if (SparSystem.Current is { } local && local.NetworkWorld != view.World) SparSystem.Current = null;
         var opponents = new Dictionary<CharacterId, CharacterId>(); var prisoners = new Dictionary<CharacterId, CharacterId>();
         var candidates = new Dictionary<CharacterId, SparSystem.Candidate>(); var teams = new Dictionary<CharacterId, CharacterId[]>();
+        var boutFactions = new Dictionary<CharacterId, int>();
         foreach (var fighter in view.Fighters)
         {
             if (!fighter.Opponent.IsNone) opponents[fighter.Id] = fighter.Opponent;
             if (!fighter.BoutOpponent.IsNone) prisoners[fighter.Id] = fighter.BoutOpponent;
             if (fighter.Candidate is { } c) candidates[fighter.Id] = c;
             if (fighter.TeamOpponents.Length > 0) teams[fighter.Id] = fighter.TeamOpponents;
+            if (fighter.OwnerFaction >= 0) boutFactions[fighter.Id] = fighter.OwnerFaction;
         }
-        View = new SparSystem.SparApiView(true, opponents, candidates, prisoners, view.Running.ToHashSet()) { TeamOpponents = teams };
+        View = new SparSystem.SparApiView(true, opponents, candidates, prisoners, view.Running.ToHashSet())
+        {
+            TeamOpponents = teams,
+            BoutFactions = boutFactions,
+        };
         Status = view.Status;
     }
 
@@ -121,18 +127,13 @@ internal sealed partial class SparSystem : ISnapshotSource, IPausedCommandHandle
         PublishApiView(world);
         var view=ApiView;
         var ids=new HashSet<CharacterId>(view.Candidates.Keys);
-        ids.UnionWith(view.Opponents.Keys); ids.UnionWith(view.BoutOpponents.Keys); ids.UnionWith(view.TeamOpponents.Keys);
+        ids.UnionWith(view.Opponents.Keys); ids.UnionWith(view.BoutOpponents.Keys); ids.UnionWith(view.TeamOpponents.Keys); ids.UnionWith(view.BoutFactions.Keys);
         var fighters=ids.OrderBy(id=>id.Slot).ThenBy(id=>id.Generation).Select(id=>new SparNetworkFighter(id,
             view.Opponents.GetValueOrDefault(id,CharacterId.None),view.BoutOpponents.GetValueOrDefault(id,CharacterId.None),
-            view.Candidates.GetValueOrDefault(id),view.TeamOpponents.GetValueOrDefault(id)??[])).ToArray();
+            view.Candidates.GetValueOrDefault(id),view.TeamOpponents.GetValueOrDefault(id)??[],view.BoutFactions.GetValueOrDefault(id,-1))).ToArray();
         return new SparNetworkView(NetworkWorld,Status(),fighters,view.Running.Order().ToArray());
     }
-    internal bool MayStop(World world,PlayerSeat seat,CharacterId id)
-    {
-        if(Find(id) is not { } bout) return false;
-        return bout.Members.Any(f=>world.Characters.TryResolveNext(f.Id,out int slot)
-            && world.Characters.Cold(slot)?.Faction==seat.Faction.Index
-            || f.Cell is { } cell && world.Fixtures.Find(cell.Cage)?.Owner==seat.Faction.Index);
-    }
+    internal bool MayStop(World world,PlayerSeat seat,CharacterId id) =>
+        Find(id) is { } bout && BoutOwnedBy(world, bout, seat.Faction.Index);
 }
 

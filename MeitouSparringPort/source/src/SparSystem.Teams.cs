@@ -49,7 +49,12 @@ internal sealed partial class SparSystem
         }
 
         bout.Centre = table.Next[bout.B.Id.Slot].Position;
-        foreach (var fighter in bout.Members) Enter(world, fighter, fighter.Id.Slot);
+        bout.OwnerFaction = table.Cold(bout.A.Id.Slot)!.Faction;
+        foreach (var fighter in bout.Members)
+        {
+            fighter.OwnerFaction = table.Cold(fighter.Id.Slot)!.Faction;
+            Enter(world, fighter, fighter.Id.Slot);
+        }
         _bouts.Add(bout);
         foreach (var fighter in bout.Members) OrderTeamFighter(world, bout, fighter);
         SparringMod.Context?.Log($"team spar started: {a.Length}v{b.Length}, tick {world.Tick}");

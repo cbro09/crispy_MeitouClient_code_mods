@@ -6,6 +6,7 @@ using Meitou.Simulation.Bodies;
 using Meitou.Simulation.Carriers;
 using Meitou.Simulation.Locks;
 using Meitou.Simulation.Movement;
+using Meitou.Simulation.Player;
 
 namespace SparringMeitou;
 
@@ -41,22 +42,128 @@ internal sealed partial class SparSystem
     // ---------- who may fight ----------
 
     /// <summary>
-    /// The player's own cage a character is locked in; null for anyone else.
+    /// Whether this faction index belongs to an active (non-dissolved) human player clan.
+    /// Falls back to <c>world.Player.Faction</c> only when no roster factions exist.
     /// </summary>
-    static Fixture? PlayersCage(World world, CharacterCold cold) =>
-        cold.IsImprisoned && cold.InWhat is { } id && world.Fixtures.Find(id) is { } cage && IsPlayers(world, cage) ? cage : null;
+    static bool IsPlayerFaction(World world, int faction) =>
+        faction >= 0 && (world.Players.Of(faction) is { } playerFaction
+            ? !playerFaction.Dissolved
+            : world.Players.Factions.Count == 0 && faction == world.Player.Faction);
 
-    static bool IsPlayers(World world, Fixture cage)
+    /// <summary>
+    /// Whether a fixture is a cage owned directly by <paramref name="faction"/> or inside a building it owns.
+    /// </summary>
+    static bool IsOwnedBy(World world, Fixture cage, int faction) =>
+        faction >= 0 && cage.Kind == FixtureKind.Cage
+        && (cage.Owner == faction || (!string.IsNullOrEmpty(cage.Building) && world.Fixtures.OwnsBuilding(cage.Building, faction)));
+
+    /// <summary>
+    /// The active human player clan that owns this cage (directly or via its building), or -1 for NPC/unowned cages.
+    /// </summary>
+    static int CageOwnerFaction(World world, Fixture cage)
     {
-        int player = world.Player.Faction;
-        return player >= 0 && cage.Kind == FixtureKind.Cage && (cage.Owner == player || world.Fixtures.OwnsBuilding(cage.Building, player));
+        if (cage.Kind != FixtureKind.Cage) return -1;
+        if (IsPlayerFaction(world, cage.Owner)) return cage.Owner;
+        if (!string.IsNullOrEmpty(cage.Building))
+        {
+            int buildingOwner = world.Fixtures.OwnerOf(cage.Building);
+            if (IsPlayerFaction(world, buildingOwner)) return buildingOwner;
+            foreach (var faction in world.Players.Factions)
+                if (!faction.Dissolved && world.Fixtures.OwnsBuilding(cage.Building, faction.Index))
+                    return faction.Index;
+        }
+        return world.Players.Factions.Count == 0 && IsOwnedBy(world, cage, world.Player.Faction)
+            ? world.Player.Faction : -1;
     }
 
-    static string? BoutRefusal(World world, CharacterCold cold, bool safe)
+    /// <summary>
+    /// The owning active human clan for a character (its faction if free, or its cage's owning clan if imprisoned), or -1.
+    /// </summary>
+    static int OwnerFactionOf(World world, CharacterCold cold)
+    {
+        if (cold.IsImprisoned)
+            return cold.InWhat is { } id && world.Fixtures.Find(id) is { } cage ? CageOwnerFaction(world, cage) : -1;
+        return cold.IsPlayer && IsPlayerFaction(world, cold.Faction) ? cold.Faction : -1;
+    }
+
+    /// <summary>
+    /// Resolves the acting clan for a command. Returns false for invalid explicit seats.
+    /// On a headless dedicated server in FreeClans mode, Seat 0 is an empty ghost seat
+    /// (Faction -1, or empty PlayerId alongside human clans); server-deferred commands
+    /// leave Seat at default 0, so <paramref name="faction"/> is -1 and the caller must
+    /// still verify both fighters belong to the same active player clan.
+    /// </summary>
+    static bool TryActingFaction(World world, SimCommand command, out int faction)
+    {
+        faction = -1;
+        if (world.Players.SeatOf(command) is not { } seat)
+            return command.Seat == 0;
+
+        if (seat.Id == 0 && (seat.Faction.Index < 0
+            || (world.Players.Mode == PlayerMode.FreeClans && string.IsNullOrEmpty(seat.PlayerId) && world.Players.Factions.Count > 1)))
+            return true;
+
+        faction = seat.Faction.Index;
+        return faction >= 0;
+    }
+
+    static bool BoutOwnedBy(World world, Bout bout, int faction) =>
+        faction >= 0 && (bout.OwnerFaction >= 0
+            ? bout.OwnerFaction == faction
+            : bout.Members.Any(f =>
+                (world.Characters.TryResolveNext(f.Id, out int slot) && world.Characters.Cold(slot) is { IsPlayer: true } cold && cold.Faction == faction)
+                || (f.Cell is { } cell && world.Fixtures.Find(cell.Cage) is { } cage && IsOwnedBy(world, cage, faction))));
+
+    static bool MayStopPrisonerBout(World world, StopPrisonerBoutCommand stop, Bout bout)
+    {
+        if (!TryActingFaction(world, stop, out int actingFaction)) return false;
+        return actingFaction < 0 || BoutOwnedBy(world, bout, actingFaction);
+    }
+
+    static int InferBoutFaction(World world, Bout bout)
+    {
+        int found = -1;
+        foreach (var fighter in bout.Members)
+        {
+            int owner = FighterOwnerFaction(world, fighter);
+            if (owner < 0) continue;
+            fighter.OwnerFaction = owner;
+            if (found < 0) found = owner;
+        }
+        return found;
+    }
+
+    static int FighterOwnerFaction(World world, Fighter fighter)
+    {
+        if (fighter.OwnerFaction >= 0) return fighter.OwnerFaction;
+        if (fighter.Cell is { } cell && world.Fixtures.Find(cell.Cage) is { } cage)
+        {
+            int owner = CageOwnerFaction(world, cage);
+            if (owner >= 0) return owner;
+        }
+        if (world.Characters.TryResolveNext(fighter.Id, out int slot) && world.Characters.Cold(slot) is { } cold)
+            return OwnerFactionOf(world, cold);
+        return -1;
+    }
+
+    /// <summary>
+    /// The player cage a character is locked in (for <paramref name="faction"/> when specified, or any active human clan otherwise); null for anyone else.
+    /// </summary>
+    static Fixture? PlayersCage(World world, CharacterCold cold, int faction = -1) =>
+        cold.IsImprisoned && cold.InWhat is { } id && world.Fixtures.Find(id) is { } cage
+        && (faction >= 0 ? IsOwnedBy(world, cage, faction) : CageOwnerFaction(world, cage) >= 0) ? cage : null;
+
+    static string? BoutRefusal(World world, CharacterCold cold, bool safe, int ownerFaction = -1)
     {
         if (Unfit(cold) is { } unfit) return unfit;
-        if (cold.IsImprisoned ? PlayersCage(world, cold) is null : !cold.IsPlayer)
-            return cold.IsImprisoned ? "not in one of your cages" : "not your prisoner";
+        if (cold.IsImprisoned)
+        {
+            if (PlayersCage(world, cold, ownerFaction) is null) return "not in one of your cages";
+        }
+        else if (!cold.IsPlayer || !IsPlayerFaction(world, cold.Faction) || (ownerFaction >= 0 && cold.Faction != ownerFaction))
+        {
+            return "not your prisoner";
+        }
         return safe && TooHurt(cold.Medical!) ? BadlyHurt : null;
     }
 
@@ -79,7 +186,7 @@ internal sealed partial class SparSystem
 
         var rules = start.Rules;
         var fighters = (A: new Fighter { Id = start.A }, B: new Fighter { Id = start.B });
-        if (StartRefusal(world, start, out int a, out int b, out var centre) is { } why)
+        if (StartRefusal(world, start, out int a, out int b, out int ownerFaction, out var centre) is { } why)
         {
             SparringMod.Context?.Log($"prisoner bout {start.Id} refused: {why}");
             RaiseBout(world, start.Id, rules, End.Refused, why, CharacterId.None, 0, fighters.A, fighters.B);
@@ -90,44 +197,54 @@ internal sealed partial class SparSystem
         var bout = new Bout
         {
             A = fighters.A, B = fighters.B, Id = start.Id, Rules = rules, Waiting = true,
+            OwnerFaction = ownerFaction,
             Started = now, LastContact = now, NextOrder = now, Radius = rules.CircleRadius * SparRules.Metre, Centre = centre,
         };
+        bout.A.OwnerFaction = bout.B.OwnerFaction = ownerFaction;
         Enter(world, bout.A, a);
         Enter(world, bout.B, b);
         _bouts.Add(bout);
         SparringMod.Context?.Log($"prisoner bout {bout.Id}: {Name(world.Characters, start.A)} ({start.A}) and {Name(world.Characters, start.B)} ({start.B}), "
-            + $"{(bout.ToTheDeath ? "to the death" : "to a knockout")}, circle {rules.CircleRadius:0.#} m, tick {now}");
+            + $"clan {ownerFaction}, {(bout.ToTheDeath ? "to the death" : "to a knockout")}, circle {rules.CircleRadius:0.#} m, tick {now}");
     }
 
-    string? StartRefusal(World world, PrisonerBoutCommand start, out int a, out int b, out Vector3 centre)
+    string? StartRefusal(World world, PrisonerBoutCommand start, out int a, out int b, out int ownerFaction, out Vector3 centre)
     {
         var rules = start.Rules;
         var table = world.Characters;
-        (a, b, centre) = (-1, -1, default);
+        (a, b, ownerFaction, centre) = (-1, -1, -1, default);
         if (rules.Problem() is { } problem) return problem;
         if (rules.ToTheDeath && combat is null) return "this world has no combat";
         if (start.A == start.B) return SameTwice;
+        if (!TryActingFaction(world, start, out int actingFaction)) return "unknown player seat";
         if (!table.TryResolveNext(start.A, out a) || !table.TryResolveNext(start.B, out b)
             || table.Cold(a) is not { } ca || table.Cold(b) is not { } cb)
             return "a fighter is not in the world";
         if (Find(start.A) is not null || Find(start.B) is not null) return AlreadyFighting;   // first: a prisoner in a bout is in no cage
 
         bool safe = rules is { KeepSafe: true, ToTheDeath: false };
-        if (BoutRefusal(world, ca, safe) is { } whyA) return $"{ca.Name}: {whyA}";
-        if (BoutRefusal(world, cb, safe) is { } whyB) return $"{cb.Name}: {whyB}";
+        if (BoutRefusal(world, ca, safe, actingFaction) is { } whyA) return $"{ca.Name}: {whyA}";
+        if (BoutRefusal(world, cb, safe, actingFaction) is { } whyB) return $"{cb.Name}: {whyB}";
+
+        int ownerA = actingFaction >= 0 ? actingFaction : OwnerFactionOf(world, ca);
+        int ownerB = actingFaction >= 0 ? actingFaction : OwnerFactionOf(world, cb);
+        if (ownerA < 0) return $"{ca.Name}: {(ca.IsImprisoned ? "not in one of your cages" : "not your prisoner")}";
+        if (ownerB < 0 || ownerB != ownerA) return $"{cb.Name}: {(cb.IsImprisoned ? "not in one of your cages" : "not your prisoner")}";
+        ownerFaction = ownerA;
+
         if (InArena(start.A) || InArena(start.B)) return "in an arena bout";
         if (PairRefusal(rules, ca.IsImprisoned, cb.IsImprisoned) is { } pair) return pair;
 
         centre = rules.CircleCentre ?? table.Next[ca.IsImprisoned ? b : a].Position;
         if (rules.CircleRadius <= 0)
-            return NoWayOut(world, ca) ?? NoWayOut(world, cb);
+            return NoWayOut(world, ca, ownerFaction) ?? NoWayOut(world, cb, ownerFaction);
         if (!world.Walkability.TryStand(centre.X, centre.Z, centre.Y, out float ground)) return "nobody can stand in the middle of the circle (or its height is not the floor's)";
         centre.Y = ground;
         return null;
     }
 
-    static string? NoWayOut(World world, CharacterCold cold) =>
-        PlayersCage(world, cold) is { } cage && FixtureRegistry.ExitSpot(cage) is null ? $"{cold.Name}: the cage has no way out, so give the bout a circle" : null;
+    static string? NoWayOut(World world, CharacterCold cold, int ownerFaction) =>
+        PlayersCage(world, cold, ownerFaction) is { } cage && FixtureRegistry.ExitSpot(cage) is null ? $"{cold.Name}: the cage has no way out, so give the bout a circle" : null;
 
     /// <summary>
     /// Notes a fighter for a bout; a prisoner is not touched until its cage opens.
@@ -181,7 +298,7 @@ internal sealed partial class SparSystem
 
     string? Unready(World world, Bout bout, Fighter fighter, CharacterCold cold)
     {
-        if (BoutRefusal(world, cold, SafeOf(bout)) is { } why) return $"{cold.Name}: {why}";
+        if (BoutRefusal(world, cold, SafeOf(bout), bout.OwnerFaction) is { } why) return $"{cold.Name}: {why}";
         return fighter.Cell?.Cage == (cold.IsImprisoned ? cold.InWhat : null)
             ? null : $"{cold.Name}: {(fighter.Cell is null ? "imprisoned" : "no longer in the same cage")}";
     }
@@ -425,7 +542,10 @@ internal sealed partial class SparSystem
         var table = world.Characters;
         if (!table.TryResolveNext(fighter.Id, out int slot) || table.Cold(slot) is not { IsImprisoned: false, Medical.Dead: false } cold) return;
 
-        if (world.Fixtures.Find(cell.Cage) is { } cage && IsPlayers(world, cage) && world.Fixtures.Imprison(world, fighter.Id, cage))
+        int expected = fighter.OwnerFaction >= 0 ? fighter.OwnerFaction : bout.OwnerFaction;
+        if (world.Fixtures.Find(cell.Cage) is { } cage
+            && (expected >= 0 ? IsOwnedBy(world, cage, expected) : CageOwnerFaction(world, cage) >= 0)
+            && world.Fixtures.Imprison(world, fighter.Id, cage))
         {
             cold.SentenceStart = cell.SentenceStart;
             cold.SentenceLength = cell.SentenceLength;

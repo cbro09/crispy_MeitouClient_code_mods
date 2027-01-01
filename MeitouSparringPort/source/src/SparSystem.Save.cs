@@ -82,6 +82,7 @@ internal sealed partial class SparSystem
 
             _saved.Remove(saved);
             var bout = Restored(world, saved, a, b);
+            bout.OwnerFaction = InferBoutFaction(world, bout);
             if (found)
             {
                 _bouts.Add(bout);
